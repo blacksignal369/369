@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-BTCUSDT Futures — 1m closed candle metrics (WebSocket)
+BTCUSDT Futures — 1m CLOSED candle metrics (WebSocket)
 
-On each 1m CLOSE:
+Each closed 1m:
   CVD (+1..-1), OBI top10 TWA (+1..-1), avg mid TWA,
-  max trade $, close price + Jeddah AM/PM time
+  max trade $, close price, Jeddah AM/PM time
+
+First close after start is skipped (partial); then every close alerts.
 """
 
 from __future__ import annotations
@@ -35,11 +37,9 @@ WS_URL = (
 
 _lock = threading.Lock()
 
-candle_open_ms: Optional[int] = None
 buy_vol = 0.0
 sell_vol = 0.0
 max_trade_usd = 0.0
-
 last_book_ts: Optional[float] = None
 last_mid: Optional[float] = None
 last_obi: Optional[float] = None
@@ -47,6 +47,8 @@ mid_acc = 0.0
 obi_acc = 0.0
 time_acc = 0.0
 
+skip_first_close = True
+closes_seen = 0
 ws_ok = False
 _started = False
 
@@ -57,7 +59,7 @@ def jeddah_ampm(ms: int) -> str:
 
 
 def send_tg(text: str, silent: bool = False) -> bool:
-    for attempt in range(4):
+    for attempt in range(5):
         try:
             r = requests.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
@@ -72,12 +74,13 @@ def send_tg(text: str, silent: bool = False) -> bool:
             )
             if r.status_code == 200 and r.json().get("ok"):
                 return True
+            print("TG status", r.status_code, r.text[:150])
             if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(1.2 * (attempt + 1))
+                time.sleep(1.5 * (attempt + 1))
                 continue
         except Exception as e:
-            print("TG", e)
-        time.sleep(0.6 * (attempt + 1))
+            print("TG err", e)
+        time.sleep(0.7 * (attempt + 1))
     return False
 
 
@@ -94,10 +97,9 @@ def flush_book_time(now: float) -> None:
     last_book_ts = now
 
 
-def reset_candle(open_ms: int) -> None:
-    global candle_open_ms, buy_vol, sell_vol, max_trade_usd
+def reset_acc() -> None:
+    global buy_vol, sell_vol, max_trade_usd
     global last_book_ts, mid_acc, obi_acc, time_acc
-    candle_open_ms = open_ms
     buy_vol = 0.0
     sell_vol = 0.0
     max_trade_usd = 0.0
@@ -112,13 +114,11 @@ def on_agg_trade(data: dict) -> None:
     try:
         price = float(data["p"])
         qty = float(data["q"])
-        is_sell_taker = bool(data.get("m"))  # m=True → taker sell
+        is_sell_taker = bool(data.get("m"))
     except (KeyError, TypeError, ValueError):
         return
     usd = price * qty
     with _lock:
-        if candle_open_ms is None:
-            return
         if is_sell_taker:
             sell_vol += qty
         else:
@@ -130,8 +130,8 @@ def on_agg_trade(data: dict) -> None:
 def on_depth(data: dict) -> None:
     global last_mid, last_obi
     try:
-        bids = data.get("b") or []
-        asks = data.get("a") or []
+        bids = data.get("bids") or data.get("b") or []
+        asks = data.get("asks") or data.get("a") or []
         if not bids or not asks:
             return
         mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
@@ -143,36 +143,21 @@ def on_depth(data: dict) -> None:
         return
     now = time.time()
     with _lock:
-        if candle_open_ms is None:
-            last_mid = mid
-            last_obi = obi
-            last_book_ts = now
-            return
         flush_book_time(now)
         last_mid = mid
         last_obi = obi
 
 
 def on_kline_close(k: dict) -> None:
-    global candle_open_ms
+    global skip_first_close, closes_seen
     try:
-        open_ms = int(k["t"])
         close_ms = int(k["T"])
         close_px = float(k["c"])
     except (KeyError, TypeError, ValueError):
         return
 
     with _lock:
-        if candle_open_ms is None:
-            # first close → arm NEXT full minute (no partial)
-            reset_candle(open_ms + 60_000)
-            print(f"Armed next candle after {jeddah_ampm(close_ms)}")
-            return
-
-        if open_ms != candle_open_ms:
-            reset_candle(open_ms + 60_000)
-            return
-
+        closes_seen += 1
         flush_book_time(time.time())
 
         total = buy_vol + sell_vol
@@ -181,19 +166,47 @@ def on_kline_close(k: dict) -> None:
         avg_obi = (obi_acc / time_acc) if time_acc > 0 else (last_obi or 0.0)
         mx = max_trade_usd
 
-        msg = (
-            f"<b>1m CLOSE</b> · BTC\n"
-            f"Time: <b>{jeddah_ampm(close_ms)}</b>\n"
-            f"Close: <b>{close_px:,.2f}</b>\n"
-            f"Avg mid: <b>{avg_mid:,.2f}</b>\n"
-            f"CVD: <b>{cvd:+.3f}</b>\n"
-            f"OBI top10: <b>{avg_obi:+.3f}</b>\n"
-            f"Max trade $: <b>{mx:,.0f}</b>"
-        )
-        print(msg.replace("<b>", "").replace("</b>", ""))
-        reset_candle(open_ms + 60_000)
+        snap = {
+            "close_ms": close_ms,
+            "close_px": close_px,
+            "cvd": cvd,
+            "avg_mid": avg_mid,
+            "avg_obi": avg_obi,
+            "mx": mx,
+            "total": total,
+            "time_acc": time_acc,
+        }
+        reset_acc()
 
-    send_tg(msg)
+    print(
+        f"[CLOSE #{closes_seen}] {jeddah_ampm(close_ms)} "
+        f"px={close_px:.2f} cvd={snap['cvd']:+.3f} "
+        f"obi={snap['avg_obi']:+.3f} max$={snap['mx']:.0f} "
+        f"vol={snap['total']:.4f} book_s={snap['time_acc']:.1f}"
+    )
+
+    if skip_first_close:
+        skip_first_close = False
+        send_tg(
+            f"<b>⏭️ Skipped partial</b>\n"
+            f"First close after start (incomplete)\n"
+            f"Next 1m close will alert\n"
+            f"{jeddah_ampm(close_ms)}"
+        )
+        print("Skipped first partial close — next one will alert")
+        return
+
+    msg = (
+        f"<b>1m CLOSE</b> · BTC\n"
+        f"Time: <b>{jeddah_ampm(snap['close_ms'])}</b>\n"
+        f"Close: <b>{snap['close_px']:,.2f}</b>\n"
+        f"Avg mid: <b>{snap['avg_mid']:,.2f}</b>\n"
+        f"CVD: <b>{snap['cvd']:+.3f}</b>\n"
+        f"OBI top10: <b>{snap['avg_obi']:+.3f}</b>\n"
+        f"Max trade $: <b>{snap['mx']:,.0f}</b>"
+    )
+    ok = send_tg(msg)
+    print("TG sent" if ok else "TG FAILED")
 
 
 def handle_msg(raw: str) -> None:
@@ -202,14 +215,15 @@ def handle_msg(raw: str) -> None:
     except json.JSONDecodeError:
         return
     data = msg.get("data")
-    stream = msg.get("stream") or ""
+    stream = (msg.get("stream") or "").lower()
     if not isinstance(data, dict):
         return
+
     if "kline" in stream:
         k = data.get("k")
-        if isinstance(k, dict) and k.get("x"):
+        if isinstance(k, dict) and k.get("x") is True:
             on_kline_close(k)
-    elif "aggTrade" in stream:
+    elif "aggtrade" in stream:
         on_agg_trade(data)
     elif "depth" in stream:
         on_depth(data)
@@ -218,28 +232,29 @@ def handle_msg(raw: str) -> None:
 def on_open(ws) -> None:
     global ws_ok, _started
     ws_ok = True
-    print("WS connected")
+    print("WS connected:", WS_URL[:60], "...")
     if not _started:
         _started = True
         send_tg(
             "<b>✅ READY</b>\n"
-            "BTCUSDT 1m live\n"
-            "Waiting for next closed candle…\n"
-            "CVD · OBI top10 · max $ · mid TWA"
+            "BTCUSDT 1m WS live\n"
+            "Collecting… first close may skip (partial)\n"
+            "Then every 1m close → alert"
         )
 
 
 def on_error(ws, err) -> None:
-    print("WS error", err)
+    print("WS error:", err)
 
 
 def on_close(ws, status, msg) -> None:
     global ws_ok
     ws_ok = False
-    print("WS closed", status, msg)
+    print("WS closed:", status, msg)
 
 
 def main() -> None:
+    print("Starting…")
     while True:
         try:
             ws = websocket.WebSocketApp(
