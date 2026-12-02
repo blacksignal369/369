@@ -1,289 +1,259 @@
 #!/usr/bin/env python3
 """
-Binance USDⓈ-M — BTCUSDT PVSRA (TradingView exact, volume only)
-1m only · 150% / 200% · no taker
-+ trade-size distribution of the alert candle (appended to the alert)
+BTCUSDT Futures — 1m closed candle metrics (WebSocket)
+
+On each 1m CLOSE:
+  CVD (+1..-1), OBI top10 TWA (+1..-1), avg mid TWA,
+  max trade $, close price + Jeddah AM/PM time
 """
 
 from __future__ import annotations
 
-import math
+import json
 import time
+import threading
 import traceback
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional
+from typing import Optional
 
 import requests
+
+try:
+    import websocket
+except ImportError:
+    raise SystemExit("pip install websocket-client requests")
 
 BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs"
 CHAT_ID = "6263967739"
 
-SYMBOL = "BTCUSDT"
-ENABLE_1M = True
-LOG_EACH_TRADE = True  # prints every trade of the alert candle to the console
-
-LOOKBACK = 10
-HEARTBEAT_SEC = 15 * 60
-REQUEST_TIMEOUT = 12
-TG_RETRIES = 5
-BINANCE_RETRIES = 4
+SYMBOL = "btcusdt"
 JEDDAH = timezone(timedelta(hours=3))
+WS_URL = (
+    "wss://fstream.binance.com/stream?streams="
+    f"{SYMBOL}@kline_1m/{SYMBOL}@aggTrade/{SYMBOL}@depth20@100ms"
+)
 
-FAPI = "https://fapi.binance.com"
-PERIOD_SEC = {"1m": 60}
+_lock = threading.Lock()
 
-last_processed_ms: Dict[str, int] = {}
+candle_open_ms: Optional[int] = None
+buy_vol = 0.0
+sell_vol = 0.0
+max_trade_usd = 0.0
+
+last_book_ts: Optional[float] = None
+last_mid: Optional[float] = None
+last_obi: Optional[float] = None
+mid_acc = 0.0
+obi_acc = 0.0
+time_acc = 0.0
+
+ws_ok = False
+_started = False
 
 
-def active_intervals() -> List[str]:
-    return ["1m"] if ENABLE_1M else []
-
-
-def jeddah_str(ms: Optional[int] = None) -> str:
-    if ms is None:
-        ms = int(time.time() * 1000)
+def jeddah_ampm(ms: int) -> str:
     dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(JEDDAH)
     return dt.strftime("%d %b %I:%M:%S %p")
 
 
-def send_tg(text: str, silent: bool = False, retries: int = TG_RETRIES) -> bool:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": text[:4000],
-        "disable_notification": silent,
-        "disable_web_page_preview": True,
-    }
-    for attempt in range(retries):
+def send_tg(text: str, silent: bool = False) -> bool:
+    for attempt in range(4):
         try:
-            r = requests.post(url, json=payload, timeout=15)
+            r = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": CHAT_ID,
+                    "text": text[:4000],
+                    "parse_mode": "HTML",
+                    "disable_notification": silent,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
             if r.status_code == 200 and r.json().get("ok"):
                 return True
             if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.2 * (attempt + 1))
                 continue
-            print("TG fail", r.status_code, r.text[:120])
         except Exception as e:
-            print("TG err", e)
-        time.sleep(0.8 * (attempt + 1))
+            print("TG", e)
+        time.sleep(0.6 * (attempt + 1))
     return False
 
 
-def get_json(path: str, params: dict = None):
-    for attempt in range(BINANCE_RETRIES):
-        try:
-            r = requests.get(f"{FAPI}{path}", params=params or {}, timeout=REQUEST_TIMEOUT)
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code in (418, 429, 500, 502, 503, 504):
-                time.sleep(1.0 * (attempt + 1))
-                continue
-            print("BINANCE", r.status_code, r.text[:100])
-        except Exception as e:
-            print("BINANCE err", e)
-        time.sleep(0.5 * (attempt + 1))
-    return None
-
-
-def pvsra_va(volumes: List[float], highs: List[float], lows: List[float]) -> int:
-    """TV exact: sma(vol[1],10) + hl peak → 200 / 150."""
-    if len(volumes) < LOOKBACK + 1:
-        return 0
-    prev_vols = volumes[-(LOOKBACK + 1) : -1]
-    avg10 = sum(prev_vols) / LOOKBACK
-    cur_vol = volumes[-1]
-    cur_hl = cur_vol * (highs[-1] - lows[-1])
-    prev_hl = [
-        volumes[-(LOOKBACK + 1) + i]
-        * (highs[-(LOOKBACK + 1) + i] - lows[-(LOOKBACK + 1) + i])
-        for i in range(LOOKBACK)
-    ]
-    max_hl10 = max(prev_hl) if prev_hl else 0.0
-    if cur_vol >= avg10 * 2.0 or cur_hl >= max_hl10:
-        return 200
-    if cur_vol >= avg10 * 1.5:
-        return 150
-    return 0
-
-
-# ───────────── trade distribution of the alert candle ─────────────
-
-def fetch_candle_trades(open_ms: int, period_ms: int) -> Optional[List[dict]]:
-    """All aggTrades inside [open_ms, open_ms + period_ms - 1]."""
-    end_ms = open_ms + period_ms - 1
-    trades: List[dict] = []
-    data = get_json(
-        "/fapi/v1/aggTrades",
-        {"symbol": SYMBOL, "startTime": open_ms, "endTime": end_ms, "limit": 1000},
-    )
-    while True:
-        if not isinstance(data, list):
-            return None
-        if not data:
-            break
-        finished = False
-        for t in data:
-            if int(t["T"]) > end_ms:
-                finished = True
-                break
-            trades.append(t)
-        if finished or len(data) < 1000:
-            break
-        data = get_json(
-            "/fapi/v1/aggTrades",
-            {"symbol": SYMBOL, "fromId": int(data[-1]["a"]) + 1, "limit": 1000},
-        )
-    return trades
-
-
-def log_trades(trades: List[dict]) -> None:
-    for t in trades:
-        ms = int(t["T"])
-        dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(JEDDAH)
-        side = "SELL" if t["m"] else "BUY"  # m = buyer is maker → taker sold
-        print(
-            f"[TRADE] {dt.strftime('%H:%M:%S')}.{ms % 1000:03d} "
-            f"id={t['a']} {side} qty={t['q']} price={t['p']}"
-        )
-
-
-def fmt_usd(x: float) -> str:
-    return f"${x:,.0f}" if x >= 100 else f"${x:,.2f}"
-
-
-def build_trade_report(trades: List[dict]):
-    """Returns (alert_text, range_beats_above) or None."""
-    usd = [float(t["q"]) * float(t["p"]) for t in trades]  # trade size in $
-    n = len(usd)
-    if n == 0:
-        return None
-    total_usd = sum(usd)
-    total_btc = sum(float(t["q"]) for t in trades)
-    if total_usd <= 0:
-        return None
-
-    s = sorted(usd)
-    # 75th percentile (nearest-rank → an actual trade size)
-    p75 = s[max(0, math.ceil(0.75 * n) - 1)]
-
-    low_vol = sum(u for u in s if u <= p75)   # lowest trade → 75th percentile
-    high_vol = sum(u for u in s if u > p75)   # above 75th percentile
-
-    text = (
-        f"\nTrades: {n:,}\n"
-        f"Volume: {total_btc:,.3f} BTC · {fmt_usd(total_usd)}\n"
-        f"Biggest trade: {fmt_usd(s[-1])}\n"
-        f"Range (lowest → 75th): {fmt_usd(s[0])} – {fmt_usd(p75)}\n"
-        f"Range contributed: {low_vol / total_usd * 100:.2f}%\n"
-        f"Above 75th contributed: {high_vol / total_usd * 100:.2f}%"
-    )
-    return text, low_vol > high_vol
-
-
-def check_interval(interval: str) -> None:
-    data = get_json(
-        "/fapi/v1/klines",
-        {"symbol": SYMBOL, "interval": interval, "limit": LOOKBACK + 3},
-    )
-    if not isinstance(data, list) or len(data) < LOOKBACK + 2:
+def flush_book_time(now: float) -> None:
+    global mid_acc, obi_acc, time_acc, last_book_ts
+    if last_book_ts is None or last_mid is None or last_obi is None:
+        last_book_ts = now
         return
+    dt = now - last_book_ts
+    if dt > 0:
+        mid_acc += last_mid * dt
+        obi_acc += last_obi * dt
+        time_acc += dt
+    last_book_ts = now
 
-    bars = data[-(LOOKBACK + 2) : -1]
-    if len(bars) < LOOKBACK + 1:
-        return
 
+def reset_candle(open_ms: int) -> None:
+    global candle_open_ms, buy_vol, sell_vol, max_trade_usd
+    global last_book_ts, mid_acc, obi_acc, time_acc
+    candle_open_ms = open_ms
+    buy_vol = 0.0
+    sell_vol = 0.0
+    max_trade_usd = 0.0
+    last_book_ts = time.time()
+    mid_acc = 0.0
+    obi_acc = 0.0
+    time_acc = 0.0
+
+
+def on_agg_trade(data: dict) -> None:
+    global buy_vol, sell_vol, max_trade_usd
     try:
-        open_t = int(bars[-1][0])
-        o = float(bars[-1][1])
-        c = float(bars[-1][4])
+        price = float(data["p"])
+        qty = float(data["q"])
+        is_sell_taker = bool(data.get("m"))  # m=True → taker sell
+    except (KeyError, TypeError, ValueError):
+        return
+    usd = price * qty
+    with _lock:
+        if candle_open_ms is None:
+            return
+        if is_sell_taker:
+            sell_vol += qty
+        else:
+            buy_vol += qty
+        if usd > max_trade_usd:
+            max_trade_usd = usd
+
+
+def on_depth(data: dict) -> None:
+    global last_mid, last_obi
+    try:
+        bids = data.get("b") or []
+        asks = data.get("a") or []
+        if not bids or not asks:
+            return
+        mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+        bid_qty = sum(float(x[1]) for x in bids[:10])
+        ask_qty = sum(float(x[1]) for x in asks[:10])
+        denom = bid_qty + ask_qty
+        obi = (bid_qty - ask_qty) / denom if denom > 0 else 0.0
     except (TypeError, ValueError, IndexError):
         return
+    now = time.time()
+    with _lock:
+        if candle_open_ms is None:
+            last_mid = mid
+            last_obi = obi
+            last_book_ts = now
+            return
+        flush_book_time(now)
+        last_mid = mid
+        last_obi = obi
 
-    if last_processed_ms.get(interval) == open_t:
-        return
 
-    volumes = [float(b[5]) for b in bars]
-    highs = [float(b[2]) for b in bars]
-    lows = [float(b[3]) for b in bars]
-
-    va = pvsra_va(volumes, highs, lows)
-    if va == 0:
-        last_processed_ms[interval] = open_t
-        return
-
-    # alert candle → pull every trade, log it, build distribution
-    report = None
+def on_kline_close(k: dict) -> None:
+    global candle_open_ms
     try:
-        trades = fetch_candle_trades(open_t, PERIOD_SEC[interval] * 1000)
-        if trades:
-            if LOG_EACH_TRADE:
-                log_trades(trades)
-            report = build_trade_report(trades)
-        else:
-            print(f"[WARN] no trades fetched for {interval} candle {open_t}")
-    except Exception:
-        traceback.print_exc()
-
-    if report is None:
-        print(f"[HOLD] no trade data — retry {interval}")
+        open_ms = int(k["t"])
+        close_ms = int(k["T"])
+        close_px = float(k["c"])
+    except (KeyError, TypeError, ValueError):
         return
 
-    extra, range_wins = report
-    if not range_wins:
-        last_processed_ms[interval] = open_t
-        print(f"[SKIP] {interval} {va}% — 0-75th did not beat above 75th")
+    with _lock:
+        if candle_open_ms is None:
+            # first close → arm NEXT full minute (no partial)
+            reset_candle(open_ms + 60_000)
+            print(f"Armed next candle after {jeddah_ampm(close_ms)}")
+            return
+
+        if open_ms != candle_open_ms:
+            reset_candle(open_ms + 60_000)
+            return
+
+        flush_book_time(time.time())
+
+        total = buy_vol + sell_vol
+        cvd = ((buy_vol - sell_vol) / total) if total > 0 else 0.0
+        avg_mid = (mid_acc / time_acc) if time_acc > 0 else (last_mid or close_px)
+        avg_obi = (obi_acc / time_acc) if time_acc > 0 else (last_obi or 0.0)
+        mx = max_trade_usd
+
+        msg = (
+            f"<b>1m CLOSE</b> · BTC\n"
+            f"Time: <b>{jeddah_ampm(close_ms)}</b>\n"
+            f"Close: <b>{close_px:,.2f}</b>\n"
+            f"Avg mid: <b>{avg_mid:,.2f}</b>\n"
+            f"CVD: <b>{cvd:+.3f}</b>\n"
+            f"OBI top10: <b>{avg_obi:+.3f}</b>\n"
+            f"Max trade $: <b>{mx:,.0f}</b>"
+        )
+        print(msg.replace("<b>", "").replace("</b>", ""))
+        reset_candle(open_ms + 60_000)
+
+    send_tg(msg)
+
+
+def handle_msg(raw: str) -> None:
+    try:
+        msg = json.loads(raw)
+    except json.JSONDecodeError:
         return
+    data = msg.get("data")
+    stream = msg.get("stream") or ""
+    if not isinstance(data, dict):
+        return
+    if "kline" in stream:
+        k = data.get("k")
+        if isinstance(k, dict) and k.get("x"):
+            on_kline_close(k)
+    elif "aggTrade" in stream:
+        on_agg_trade(data)
+    elif "depth" in stream:
+        on_depth(data)
 
-    msg = f"{'🟢' if c > o else '🔴'} {interval} · {va}%{extra}"
-    if send_tg(msg):
-        last_processed_ms[interval] = open_t
-        print(f"[ALERT] {msg}")
-    else:
-        print(f"[HOLD] TG failed — retry {interval}")
+
+def on_open(ws) -> None:
+    global ws_ok, _started
+    ws_ok = True
+    print("WS connected")
+    if not _started:
+        _started = True
+        send_tg(
+            "<b>✅ READY</b>\n"
+            "BTCUSDT 1m live\n"
+            "Waiting for next closed candle…\n"
+            "CVD · OBI top10 · max $ · mid TWA"
+        )
 
 
-def near_close_window(interval: str, now: float) -> bool:
-    period = PERIOD_SEC[interval]
-    return 2.0 <= (now % period) <= 120.0
+def on_error(ws, err) -> None:
+    print("WS error", err)
 
 
-def startup() -> bool:
-    data = get_json("/fapi/v1/klines", {"symbol": SYMBOL, "interval": "1m", "limit": 3})
-    if not isinstance(data, list) or len(data) < 2:
-        send_tg(f"❌ STARTUP FAILED\n{SYMBOL}")
-        return False
-    tfs = ", ".join(active_intervals())
-    return send_tg(
-        f"✅ READY\n"
-        f"{SYMBOL} · Futures\n"
-        f"TFs: {tfs}\n"
-        f"PVSRA 150% / 200% (TV volume only)\n"
-        f"{jeddah_str()}"
-    )
+def on_close(ws, status, msg) -> None:
+    global ws_ok
+    ws_ok = False
+    print("WS closed", status, msg)
 
 
 def main() -> None:
-    if not startup():
-        time.sleep(5)
-    last_hb = time.time()
-    last_poll: Dict[str, float] = {iv: 0.0 for iv in active_intervals()}
     while True:
         try:
-            now = time.time()
-            for iv in active_intervals():
-                if near_close_window(iv, now) and (now - last_poll.get(iv, 0) > 15):
-                    last_poll[iv] = now
-                    try:
-                        check_interval(iv)
-                    except Exception:
-                        traceback.print_exc()
-            if now - last_hb >= HEARTBEAT_SEC:
-                if send_tg("❤️", silent=True):
-                    last_hb = now
-            time.sleep(3)
+            ws = websocket.WebSocketApp(
+                WS_URL,
+                on_open=on_open,
+                on_message=lambda w, m: handle_msg(m),
+                on_error=on_error,
+                on_close=on_close,
+            )
+            ws.run_forever(ping_interval=20, ping_timeout=10)
         except Exception:
             traceback.print_exc()
-            time.sleep(10)
+        print("Reconnect in 5s…")
+        time.sleep(5)
 
 
 if __name__ == "__main__":
