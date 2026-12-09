@@ -6,7 +6,7 @@ import asyncio, json, math, time
 from collections import deque
 import aiohttp, websockets
 
-BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs"
+BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzlXEmQSpT7bs"
 CHAT_ID   = "6263967739"
 
 WS_URL     = "wss://fstream.binance.com/market/ws/btcusdt@aggTrade"
