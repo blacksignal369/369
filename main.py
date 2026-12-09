@@ -26,7 +26,7 @@ COOLDOWN = 30        # seconds between alerts of the same side
 BAR_HALF = 6         # bar width on each side of center
 
 GREEN, RED, DIM, RESET = "\033[92m", "\033[91m", "\033[90m", "\033[0m"
-
+ 
 trades = deque()     # (ts, signed_qty)
 samples = deque()    # (ts, cvd)
 last_price = 0.0
