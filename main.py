@@ -19,7 +19,7 @@ import websockets
 BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs"
 CHAT_ID = "6263967739"
 
-WS_URL = "wss://fstream.binance.com/ws/btcusdt@aggTrade"
+WS_URL = "wss://fstream.binance.com/market/ws/btcusdt@aggTrade"
 
 CVD_WINDOW = 30      # seconds of taker volume summed into CVD
 PCT_LOOKBACK = 30    # seconds of CVD readings used for the percentile
