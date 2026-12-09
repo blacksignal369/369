@@ -32,6 +32,7 @@ COOLDOWN = 30        # seconds between alerts of the same side
 trades = deque()     # (ts, signed_qty)
 samples = deque()    # (ts, cvd)
 last_price = 0.0
+tick = 0
 last_alert = {"BUY": 0.0, "SELL": 0.0}
 
 
@@ -77,10 +78,16 @@ async def sampler(session):
             samples.popleft()
 
         if len(samples) < MIN_SAMPLES:
+            print(f"warming up {len(samples)}/{MIN_SAMPLES} | price {last_price:,.1f} | cvd {cvd:+.3f}", flush=True)
             continue
 
         vals = [v for _, v in samples]
         pct = 100.0 * sum(1 for v in vals if v <= cvd) / len(vals)
+
+        global tick
+        tick += 1
+        if tick % 10 == 0:
+            print(f"alive | price {last_price:,.1f} | cvd {cvd:+.3f} | pct {pct:.0f} | trades in window {len(trades)}", flush=True)
 
         side = None
         if pct >= HI_PCT and cvd > 0:
