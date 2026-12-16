@@ -11,10 +11,11 @@ import websockets
 TELEGRAM_BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs"
 TELEGRAM_CHAT_ID = "6263967739"
 
-WS_URL = "wss://fstream.binance.com/ws/btcusdt@depth5@100ms"
+WS_URL = "wss://fstream.binance.com/ws/btcusdt@depth20@100ms"
 ALERT_THRESHOLD = 0.89
 HEARTBEAT_INTERVAL = 8 * 60          # 8 minutes
 JEDDAH = ZoneInfo("Asia/Riyadh")
+TOP_LEVELS = 20
 # ============================================
 
 
@@ -44,6 +45,7 @@ async def run_bot():
     send_telegram(
         f"🚀 <b>Bot Started</b>\n"
         f"Symbol: BTCUSDT (Binance)\n"
+        f"Using: Top {TOP_LEVELS} levels\n"
         f"Time: {jeddah_time()}"
     )
 
@@ -65,14 +67,15 @@ async def run_bot():
                     if not bids or not asks:
                         continue
 
-                    best_bid_size = float(bids[0][1])
-                    best_ask_size = float(asks[0][1])
+                    # Top 20 levels volume
+                    bid_vol = sum(float(size) for _, size in bids[:TOP_LEVELS])
+                    ask_vol = sum(float(size) for _, size in asks[:TOP_LEVELS])
 
-                    total = best_bid_size + best_ask_size
+                    total = bid_vol + ask_vol
                     if total == 0:
                         continue
 
-                    ratio = (best_bid_size - best_ask_size) / total
+                    ratio = (bid_vol - ask_vol) / total
                     now = time.time()
 
                     # Ratio Alert
