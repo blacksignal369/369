@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -9,8 +8,8 @@ import requests
 import websockets
 
 # ================== CONFIG ==================
-TELEGRAM_BOT_TOKEN = os.getenv("7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs")
-TELEGRAM_CHAT_ID = os.getenv("6263967739")
+TELEGRAM_BOT_TOKEN = "7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs"
+TELEGRAM_CHAT_ID = "6263967739"
 
 WS_URL = "wss://fstream.binance.com/ws/btcusdt@depth5@100ms"
 ALERT_THRESHOLD = 0.89
@@ -20,9 +19,6 @@ JEDDAH = ZoneInfo("Asia/Riyadh")
 
 
 def send_telegram(message: str):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing")
-        return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
@@ -42,7 +38,7 @@ def jeddah_time():
 async def run_bot():
     last_heartbeat = time.time()
     last_alert_time = 0
-    alert_cooldown = 10          # seconds
+    alert_cooldown = 10
     failure_notified = False
 
     send_telegram(
@@ -79,7 +75,7 @@ async def run_bot():
                     ratio = (best_bid_size - best_ask_size) / total
                     now = time.time()
 
-                    # ----- Ratio Alert -----
+                    # Ratio Alert
                     if abs(ratio) >= ALERT_THRESHOLD:
                         if now - last_alert_time > alert_cooldown:
                             direction = "BID heavy" if ratio > 0 else "ASK heavy"
@@ -92,7 +88,7 @@ async def run_bot():
                             last_alert_time = now
                             print(f"Alert: {ratio:.4f}")
 
-                    # ----- Heartbeat -----
+                    # Heartbeat every 8 minutes
                     if now - last_heartbeat >= HEARTBEAT_INTERVAL:
                         send_telegram(
                             f"🟢 Bot is running\n"
@@ -113,7 +109,4 @@ async def run_bot():
 
 
 if __name__ == "__main__":
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
-    else:
-        asyncio.run(run_bot())
+    asyncio.run(run_bot())
