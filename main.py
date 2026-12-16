@@ -9,8 +9,8 @@ import requests
 import websockets
 
 # ================== CONFIG ==================
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+TELEGRAM_BOT_TOKEN = os.getenv("7541584197:AAGZuuVygk54j3P6p_pcXZzplXEmQSpT7bs")
+TELEGRAM_CHAT_ID = os.getenv("6263967739")
 
 WS_URL = "wss://fstream.binance.com/ws/btcusdt@depth5@100ms"
 ALERT_THRESHOLD = 0.89
